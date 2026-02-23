@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Personal Gym Log</title>
+
+<!-- Firebase v8 -->
+<script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-app.js"></script>
+<script src="https://www.gstatic.com/firebasejs/8.10.0/firebase-firestore.js"></script>
+
+<!-- Chart.js -->
+<script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+<style>
+body{font-family:Arial;background:#0f172a;color:#e5e7eb;padding:10px}
+.section{background:#111827;padding:12px;margin:10px 0;border-radius:10px}
+h2,h3{text-align:center;color:#38bdf8}
+table{width:100%;border-collapse:collapse;margin-bottom:6px}
+th,td{border:1px solid #334155;padding:6px;text-align:center}
+input{width:100%;background:#1f2937;color:white;border:none;padding:4px}
+button{padding:8px;width:100%;background:#38bdf8;border:none;border-radius:6px}
+.hidden{display:none}
+.ai{opacity:.85;margin-bottom:10px}
+canvas{background:white;border-radius:10px;padding:6px}
+</style>
+</head>
+<body>
+
+<div id="lock" class="section">
+  <h2>🔐 Enter PIN</h2>
+  <input type="password" id="pin">
+  <button onclick="unlock()">Unlock</button>
+</div>
+
+<div id="app" class="hidden">
+
+<div class="section">
+  <h2 id="title"></h2>
+  <input type="date" id="datePicker" onchange="loadDay()">
+</div>
+
+<div class="section" id="workout"></div>
+
+<div class="section">
+  <h2>📊 Progress Chart</h2>
+  <canvas id="chart"></canvas>
+</div>
+
+</div>
+
+<script>
+/* ================= CONFIG ================= */
+
+// 🔐 PIN (SHA-256)
+const PIN_HASH =
+"dfcafae694259c719203dd502252ab975bf6849dc6c8f5fcbe1eda19a821db4d";
+
+// Firebase
+firebase.initializeApp({
+  apiKey: "AIzaSyAZn2a996WG3AvnEasiEgwK-5y8H4ZY-NE",
+  projectId: "personal-gym-app-4942f"
+});
+const db = firebase.firestore();
+const DOC = db.collection("gymData").doc("MASTER_DOC");
+
+// 🏋️ PROGRAM TEMPLATE
+const PROGRAM = {
+  lower: {
+    "Squat": { sets:3, target:"5", weight:40 },
+    "Romanian Deadlift": { sets:3, target:"8", weight:30 },
+    "Leg Press": { sets:2, target:"10", weight:90 },
+    "Leg Curl": { sets:2, target:"10–12", weight:40 },
+    "Calf Raises": { sets:3, target:"12–15", weight:30 }
+  },
+  push: {
+    "Incline DB Press": { sets:3, target:"6–8", weight:15 },
+    "Flat Press": { sets:2, target:"8–10", weight:40 },
+    "DB Shoulder Press": { sets:2, target:"8", weight:12.5 },
+    "Lateral Raises": { sets:3, target:"12–15", weight:7.5 },
+    "Tricep Pushdown": { sets:2, target:"10–12", weight:35 }
+  },
+  pull: {
+    "Lat Pulldown": { sets:3, target:"8–10", weight:50 },
+    "Chest Supported Row": { sets:3, target:"8–10", weight:25 },
+    "1-Arm DB Row": { sets:2, target:"10", weight:20 },
+    "Preacher Curl": { sets:2, target:"10–12", weight:22.5 },
+    "Hammer Curl": { sets:2, target:"8–10", weight:12.5 },
+    "Abs": { sets:3, target:"12–15", weight:20 }
+  }
+};
+
+/* ================= STATE ================= */
+
+let DATA = { workouts:{} };
+let chartInstance = null;
+
+/* ================= AUTH ================= */
+
+async function unlock(){
+  const pin = document.getElementById("pin").value;
+  const hash = await crypto.subtle.digest(
+    "SHA-256", new TextEncoder().encode(pin)
+  );
+  const hex = Array.from(new Uint8Array(hash))
+    .map(b=>b.toString(16).padStart(2,"0")).join("");
+
+  if(hex !== PIN_HASH){ alert("Wrong PIN"); return; }
+
+  document.getElementById("lock").classList.add("hidden");
+  document.getElementById("app").classList.remove("hidden");
+  loadData();
+}
+
+/* ================= LOAD ================= */
+
+async function loadData(){
+  const snap = await DOC.get();
+  if(snap.exists) DATA = snap.data();
+  if(!DATA.workouts) DATA.workouts = {};
+
+  datePicker.value = today();
+  loadDay();
+}
+
+/* ================= DATE LOGIC ================= */
+
+function today(){
+  return new Date().toISOString().slice(0,10);
+}
+
+function getDayType(date){
+  const idx = Math.floor(new Date(date).getTime() / 86400000) % 3;
+  return ["lower","push","pull"][idx];
+}
+
+/* ================= DAY LOAD ================= */
+
+function loadDay(){
+  const date = datePicker.value;
+  const dayType = getDayType(date);
+
+  title.innerText = `${date} — ${dayType.toUpperCase()}`;
+
+  if(!DATA.workouts[date]){
+    DATA.workouts[date] = { dayType, exercises:{} };
+
+    Object.entries(PROGRAM[dayType]).forEach(([ex,cfg])=>{
+      DATA.workouts[date].exercises[ex] = {
+        target: cfg.target,
+        sets: Array.from({length:cfg.sets},()=>({
+          weight: cfg.weight,
+          reps: "",
+          rir: ""
+        }))
+      };
+    });
+    save();
+  }
+  renderWorkout(date);
+}
+
+/* ================= RENDER ================= */
+
+function renderWorkout(date){
+  const w = DATA.workouts[date];
+  let html = "";
+
+  Object.entries(w.exercises).forEach(([ex,data])=>{
+    html += `<h3 onclick="drawChart('${ex}')" style="cursor:pointer">
+      ${ex} <span style="opacity:.6">(Target ${data.target})</span></h3>`;
+
+    html += `<table>
+      <tr><th>Set</th><th>Weight</th><th>Reps</th><th>RIR</th></tr>`;
+
+    data.sets.forEach((s,i)=>{
+      html += `<tr>
+        <td>${i+1}</td>
+        <td><input value="${s.weight}"
+          onchange="update('${date}','${ex}',${i},'weight',this.value)"></td>
+        <td><input value="${s.reps}"
+          onchange="update('${date}','${ex}',${i},'reps',this.value)"></td>
+        <td><input value="${s.rir}"
+          onchange="update('${date}','${ex}',${i},'rir',this.value)"></td>
+      </tr>`;
+    });
+    html += `</table>
+      <div class="ai">🧠 ${aiSuggest(date,ex)}</div>`;
+  });
+
+  workout.innerHTML = html;
+}
+
+/* ================= UPDATE ================= */
+
+function update(date,ex,i,key,val){
+  DATA.workouts[date].exercises[ex].sets[i][key]=val;
+  save();
+}
+
+/* ================= AI ================= */
+
+function aiSuggest(date,ex){
+  const curr = DATA.workouts[date].exercises[ex];
+  const past = Object.keys(DATA.workouts)
+    .filter(d=>d<date && DATA.workouts[d].exercises[ex])
+    .sort();
+
+  if(!past.length) return "First time logging this lift";
+
+  const prev = DATA.workouts[past[past.length-1]].exercises[ex];
+  const cm = Math.max(...curr.sets.map(s=>+s.weight));
+  const pm = Math.max(...prev.sets.map(s=>+s.weight));
+  const avgRIR =
+    curr.sets.reduce((a,b)=>a+(+b.rir||0),0)/curr.sets.length;
+
+  if(cm>pm && avgRIR<=1) return "Increase weight next session";
+  if(cm===pm && avgRIR>=2) return "Push reps before increasing";
+  if(cm<pm) return "Consider deload or recovery";
+  return "Solid session";
+}
+
+/* ================= CHART ================= */
+
+function drawChart(ex){
+  const labels=[],values=[];
+  Object.entries(DATA.workouts).sort().forEach(([d,w])=>{
+    if(w.exercises[ex]){
+      labels.push(d);
+      values.push(Math.max(...w.exercises[ex].sets.map(s=>+s.weight)));
+    }
+  });
+
+  if(chartInstance) chartInstance.destroy();
+  chartInstance = new Chart(chart,{
+    type:"line",
+    data:{labels,
+      datasets:[{label:ex,data:values,borderColor:"#38bdf8"}]},
+    options:{responsive:true}
+  });
+}
+
+/* ================= SAVE ================= */
+
+async function save(){
+  await DOC.set(DATA);
+}
+</script>
+
+</body>
+</html>
